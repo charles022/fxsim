@@ -1,0 +1,5 @@
+ArrivalTime,TrailerOrigin,AvgUnloadTime,Total_NC_Count,Dest_A_Mix,Dest_B_Mix,Dest_C_Mix,DoorSet
+0,ATL,45,600,0.7,0.2,0.1,0
+5,MEM,60,750,0.1,0.8,0.1,1
+60,ATL,48,650,0.6,0.3,0.1,0
+120,CLT,40,500,0.2,0.2,0.6,2

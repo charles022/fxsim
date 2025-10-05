@@ -1,0 +1,27 @@
+# Simulation run parameters
+run_duration_minutes: 480 # 8 hours
+random_seed: 42
+
+# Resource counts
+num_door_sets: 5
+num_drivers: 5
+trains_per_set: 3
+carts_per_train: 3
+cart_capacity: 25
+
+# Active strategy for this run
+# Options: "DedicatedTrains"
+active_strategy: "DedicatedTrains"
+
+# Timing parameters (in minutes)
+time_per_package_load: 0.1 # Faster for demo purposes
+priority_load_modifier: 0.7 
+travel_time_to_belt: 10
+travel_time_empty: 8
+unload_time_per_package: 0.08
+
+# Belt configuration for this scenario
+belt_destination_map:
+  A: 0
+  B: 1
+  C: 2

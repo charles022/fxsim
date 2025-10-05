@@ -1,0 +1,6 @@
+{
+    "total_throughput": 2100,
+    "avg_cycle_time_minutes": "Not fully implemented in this baseline",
+    "avg_train_queue_time_minutes": 2.14,
+    "max_train_queue_time_minutes": 10.0
+}
