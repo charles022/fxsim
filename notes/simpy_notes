@@ -1,0 +1,280 @@
+# vim: ft=python
+
+
+Awesome—let’s turn everything we talked about into a tight “cookbook.”
+Each item has (1) what it is and (2) the tiniest possible SimPy snippet that shows exactly how to do it.
+
+0) Minimal SimPy scaffold you can reuse
+import simpy
+
+env = simpy.Environment()
+
+# Register processes
+# env.process(my_proc(env, ...))
+# env.run(until=SIM_TIME)
+
+1) Environment, process, event, timeout
+
+What: SimPy runs processes (generators) that yield events. env.timeout(dt) is a built-in event.
+
+def worker(env):
+    # do work...
+    yield env.timeout(5)  # wait 5 simulated time units
+    # continue...
+
+env.process(worker(env))
+env.run(until=10)
+
+2) Register a process on an environment
+
+What: You “attach” a process with env.process(...), then env.run(...).
+
+def proc(env): 
+    yield env.timeout(1)
+
+env.process(proc(env))
+env.run(until=3)
+
+3) Run for a fixed simulated time (vs until all finish)
+
+What: Limit the simulation horizon.
+
+env.run(until=300)   # run for 300 units (e.g., minutes)
+
+4) Discrete items vs continuous amounts
+
+Store = discrete items (packages). Container = continuous quantity (liters, kg).
+
+# Store
+binA = simpy.Store(env, capacity=50)
+yield binA.put("pkg-1")
+pkg = yield binA.get()  # blocks if empty
+
+# Container
+tank = simpy.Container(env, capacity=100.0, init=20.0)
+yield tank.get(5.0)     # blocks until >=5.0 available
+yield tank.put(10.0)    # blocks until free space
+
+5) Automatic waiting when source empty / dest full
+
+What: get() blocks if empty; put() blocks if full—no custom polling.
+
+def loader(env, source, dest, handle=2):
+    while True:
+        item = yield source.get()    # waits if empty
+        yield env.timeout(handle)
+        yield dest.put(item)         # waits if dest full
+
+6) Basic “fixed rate” work (do X every dt)
+
+What: Put the timeout inside the loop.
+
+def feeder(env, out_store, every=5):
+    i = 0
+    while True:
+        yield env.timeout(every)
+        yield out_store.put(f"pkg-{i}")
+        i += 1
+
+7) Multiple processes at once (cooperative interleaving)
+
+What: Start many; SimPy schedules them by event times.
+
+env.process(loader(env, binA, binB, handle=2))
+env.process(loader(env, binB, binC, handle=3))
+env.run(until=100)
+
+8) “Hierarchy” of Stores (Store of carts, each cart is a Store of packages)
+
+What: First get() a cart from the location’s cart-queue, then get() items from that cart.
+
+def handle_at_area(env, area_carts, load_bin, handle=0.5):
+    while True:
+        cart = yield area_carts.get()     # cart is a simpy.Store
+        if len(cart.items) == 0:
+            # no items? return cart and wait for a different one
+            yield area_carts.put(cart)
+            yield env.timeout(1)
+            continue
+        pkg = yield cart.get()            # take one from the cart
+        yield env.timeout(handle)
+        yield load_bin.put(pkg)
+        yield area_carts.put(cart)        # return cart to area queue
+
+9) Ownership hand-off queues (loadable → drivable)
+
+What: Enforce “who can touch a cart” by which queue it sits in.
+
+loadable = simpy.Store(env)      # for loaders only
+drivable = simpy.Store(env)      # for drivers only
+
+def loader(env, src_bin, loadable, drivable, cap=20, handle=0.2):
+    cart = yield loadable.get()
+    while len(cart.items) < cart.capacity:
+        pkg = yield src_bin.get()
+        yield env.timeout(handle)
+        yield cart.put(pkg)
+    yield drivable.put(cart)      # hand off when full
+
+def driver(env, drivable, loadable_dest, dest_bin, travel=8, unload=0.1):
+    cart = yield drivable.get()
+    yield env.timeout(travel)
+    while cart.items:
+        pkg = yield cart.get()
+        yield env.timeout(unload)
+        yield dest_bin.put(pkg)
+    yield loadable_dest.put(cart) # empty back into loadable at dest
+
+10) Priority across groups of bins (try preferred, else fallback)
+
+What: First try preferred group “now”; else wait on all groups and take whichever arrives first.
+Use env.any_of([...get events...]), then cancel losers.
+
+def any_first(env, stores):
+    events = [s.get() for s in stores]
+    done = yield env.any_of(events)
+    win_ev = next(iter(done.events))
+    # cancel losing gets
+    for ev in events:
+        if ev is not win_ev and not ev.triggered:
+            ev.cancel()
+    return win_ev.value
+
+def prioritized_mover(env, groups, dests, priority, handle=0.3):
+    while True:
+        # fast-path: take immediately from first non-empty group
+        picked = None
+        for g in priority:
+            nonempty = [s for s in groups[g] if len(s.items) > 0]
+            if nonempty:
+                item = nonempty[0].items.pop(0)
+                picked = (g, item); break
+        if not picked:
+            # wait on any source across all groups
+            all_sources = [s for g in priority for s in groups[g]]
+            item = yield from any_first(env, all_sources)
+            g = next(gg for gg, lst in groups.items() if any(item is x for x in lst))  # optional
+            picked = (g, item)
+        g, item = picked
+        yield env.timeout(handle)
+        yield dests[g].put(item)
+
+
+Tip: for a fully safe version, construct get() events even for the “fast path” and cancel losers, just like the any_of path.
+
+11) Priority with stickiness (stay on secondary until it’s empty)
+
+What: Keep a local state: current_group. Only switch when the current group is empty.
+
+def sticky_priority_mover(env, groups, dests, primary, backups, handle=0.3):
+    current = primary
+    while True:
+        # if current group empty now, try to switch (prefer primary if any)
+        if all(len(s.items) == 0 for s in groups[current]):
+            # choose next group: primary if non-empty, else first non-empty backup
+            candidates = [primary] + backups
+            nonempty_groups = [g for g in candidates if any(len(s.items) > 0 for s in groups[g])]
+            if nonempty_groups:
+                current = nonempty_groups[0]
+            else:
+                # wait on ANY bin across all groups, then set current accordingly
+                all_sources = [s for g in candidates for s in groups[g]]
+                item = yield from any_first(env, all_sources)
+                # find which store delivered the item & its group
+                grp = next(g for g, lst in groups.items() if any(item is x for x in lst))
+                current = grp
+                # deliver that item now
+                yield env.timeout(handle)
+                yield dests[current].put(item)
+                continue
+
+        # drain current group until empty
+        # (use any_first over only the group's stores so we block here if needed)
+        group_sources = groups[current]
+        if all(len(s.items) == 0 for s in group_sources):
+            yield env.timeout(0)  # nothing now; loop will switch next tick
+            continue
+        # take one
+        if any(len(s.items) > 0 for s in group_sources):
+            # non-blocking take for brevity:
+            src = next(s for s in group_sources if len(s.items) > 0)
+            item = src.items.pop(0)
+        else:
+            item = yield from any_first(env, group_sources)
+        yield env.timeout(handle)
+        yield dests[current].put(item)
+        # loop continues; we stay on current until its bins are empty
+
+12) Consolidate 9 → 3 (A–C → 1, D–F → 2, G–I → 3)
+
+What: Group mapping and tiny runner.
+
+# Build sources A..I
+sources = [simpy.Store(env, capacity=999) for _ in range(9)]
+A,B,C,D,E,F,G,H,I = sources
+
+# Grouping
+groups = {
+    1: [A,B,C],
+    2: [D,E,F],
+    3: [G,H,I],
+}
+# Dest load bins
+loads = {g: simpy.Store(env, capacity=200) for g in (1,2,3)}
+
+# Seed a few
+A.items += ["A0","A1"]; E.items += ["E0"]; I.items += ["I0","I1","I2"]
+
+# Two employees with different preferences
+env.process(sticky_priority_mover(env, groups, loads, primary=1, backups=[2,3], handle=0.2))
+env.process(sticky_priority_mover(env, groups, loads, primary=2, backups=[1,3], handle=0.2))
+
+env.run(until=30)
+
+13) Wait on one of several carts/bins (helper you can reuse)
+
+What: Canonical any_of utility with cancellation.
+
+def first_ready_from(env, stores):
+    events = [s.get() for s in stores]
+    done = yield env.any_of(events)
+    win = next(iter(done.events))
+    for ev in events:
+        if ev is not win and not ev.triggered:
+            ev.cancel()
+    return win.value
+
+
+Use it whenever you need “take whichever queue produces work first.”
+
+14) Two-stage “ready” queues (loader vs driver) with fullness check
+
+What: Hand the cart from loaders to drivers only when full.
+
+def load_until_full(env, source, loadable, drivable, cap, handle=0.2):
+    while True:
+        cart = yield loadable.get()
+        while len(cart.items) < cart.capacity:
+            pkg = yield source.get()
+            yield env.timeout(handle)
+            yield cart.put(pkg)
+        yield drivable.put(cart)  # only when full
+
+15) Location-scoped access (only employees at a location may touch carts)
+
+What: Keep separate queues per location; processes only touch their location’s queue.
+
+carts_at = {
+    "DockA": simpy.Store(env),
+    "DockB": simpy.Store(env),
+}
+def loader_at(env, where, carts_at, source, dest, handle=0.3):
+    while True:
+        cart = yield carts_at[where].get()   # only local queue
+        pkg = yield source.get()
+        yield env.timeout(handle)
+        yield cart.put(pkg)
+        yield carts_at[where].put(cart)
+
+
+(You can move carts between locations by yield carts_at["DockB"].put(cart) in a driver process.)
