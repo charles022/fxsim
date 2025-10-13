@@ -87,6 +87,18 @@ def source_process(env, dest, rate):
 ### (ie items, pkgs, id) ###
 ############################
 
+# store.capacity:maximum number of items allowed
+# store.items: list of current items
+# len(store.items): how many items currently in the store
+# Store.get():
+#   - always removes the first (FIFO) entity in the store
+#   - takes no arguments
+# FilterStore.get():
+#   - can be customized by a filter to only retrieve objects matching a given criterion.
+
+
+
+
 # Store: for discrete items ie pkgs, id
 dest = simpy.Store(env, capacity=10)
 # how to use a Store
@@ -115,6 +127,8 @@ pkg = yield binA.get()  # blocks if empty
 ## def consumer(env, store, n):
 ##     items = [yield store.get() for _ in range(n)]
 ##     print(f"{env.now}: got {n} items: {items}")
+
+
 
 
 ### Container ##############
@@ -206,6 +220,47 @@ def put_to_any(env, stores, item):
     return stores[reqs.index(winner_evt)]
 
 
+
+
+
+
+
+### place in a primary store ###
+### otherwise ##################
+### first/next available #######
+################################
+
+def put_to_any(env, stores, item):
+    hold = simpy.Store(capacity = 1)
+
+    hold_process = lambda cart: hold.put(yield cart.get())
+
+    # Fast path: if any store has space now, just use it (no races, no cancels).
+    for s in stores:
+        if len(s.items) < s.capacity:
+            yield s.put(item)
+            return s
+
+    # Otherwise, race multiple put-requests and take the first that fits.
+    reqs = [hold_proces(cart) for cart in area]
+    done = yield AnyOf(env, reqs)          # OR: yield reqs[0] | reqs[1] | reqs[2] ...
+
+
+    # Identify the winning request (the event that completed)
+    winner_evt = next(iter(done))
+
+    # Cancel all other outstanding requests so the item isn't duplicated
+    for r in reqs:
+        if r is not winner_evt and not r.processed:
+            r.cancel()
+
+    # Return the store we actually put into (optional)
+    return stores[reqs.index(winner_evt)]
+
+
+
+
+
 ### to do ###
 
 ''' for loading to one of several...'''
@@ -226,6 +281,129 @@ def put_to_any(env, stores, item):
     complete or before we even start the timeout or go to the next one.
 '''
 
+
+
+
+
+import simpy
+import itertools
+import random
+import numpy as np
+
+# globals
+env = simpy.Environment()
+next_id = itertools.count(0)
+
+class Pkg:
+    def __init__(self, pkg_id, dest):
+        self.pkg_id = pkg_id
+        self.dest = dest
+
+
+
+def populate_trailer(trailer, pkg_count, dest_count):
+
+    # array of the unique values (dests) that will be generated
+    numbers = np.arange(1, dest_count+1)
+    # uniform random weights between 0 and 1.
+    weights = np.random.rand(dest_count)
+    # dividing by weights.sum() normalizes weights so they sum to 1.
+    probabilities = weights / weights.sum() 
+    # Generate one random number according to those probabilities
+    # pkg = np.random.choice(numbers, p=probabilities)
+    # generate sample 
+    sample = np.random.choice(numbers, size=pkg_count, p=probabilities)
+    
+    # create empty trailer
+    for i in sample: # iterate through sample populate trailer w/ sample + unique _id
+        _id = next(next_id)
+        _dest = i # pkg = np.random.choice(numbers, p=probabilities)
+        pkg = Pkg(_id, _dest)
+        yield trailer.put(pkg)
+
+
+trailerA = simpy.Store(capacity = 1000)
+env.process(populate_trailer(trailer = trailerA, pkg_count = 800, dest_count = 3))
+
+trailerB = populate_trailer(pkg_count = 1000, dest_count = 3)
+env.process(populate_trailer(trailer = trailerB, pkg_count = 800, dest_count = 3))
+
+# using FilterStore so that we can yield packages where the carts have capacity
+rollerA = simpy.FilterStore(capacity = 20)
+rollerB = simpy.FilterStore(capacity = 20)
+
+
+def trailer_to_roller(env, source, dest, rate):
+    while True:
+        yield env.timeout(rate)
+        pkg = yield source.get()
+        yield dest.put(pkg)
+    ...
+
+
+env.process(trailer_to_roller(env, source = trailerA, dest = rollerA, rate = 110))
+env.process(trailer_to_roller(env, source = trailerB, dest = rollerB, rate = 110))
+
+
+# class Cart:
+#     def __init__(self, simpyStore):
+#         self.simpyStore = simpyStore
+#         self.hold = 0 # used to reserve space on a cart during roller->cart transition
+
+cartA1 = simpy.Store(capacity = 8)
+cartA2 = simpy.Store(capacity = 8)
+cartA3 = simpy.Store(capacity = 8)
+
+cartB1 = simpy.Store(capacity = 8)
+cartB2 = simpy.Store(capacity = 8)
+cartB3 = simpy.Store(capacity = 8)
+
+# .hold used to reserve space on a cart during roller->cart transition
+cartA1.hold = 0
+cartA2.hold = 0
+cartA3.hold = 0
+
+cartB1.hold = 0
+cartB2.hold = 0
+cartB3.hold = 0
+
+# cart chosen based on pkg, need a flexible rate
+cartA1.rate = 100
+cartA2.rate = 90
+cartA3.rate = 80
+
+cartB1.rate = 100
+cartB2.rate = 90
+cartB3.rate = 80
+
+
+def roller_to_cart(env, source, dest_cart_map):
+    while True:
+        for pkg in source.items: # FIFO
+            cart = dest_cart_map[pkg.pkg_dest]
+            if (cart.capacity + cart.hold) < len(cart.items):
+                cart.hold += 1 # reserve capacity before/during transition, entity not left in limbo
+                pkg = yield source.get(lambda x: x.pkg_id == pkg.pkg_id)
+                yield env.timeout(cart.rate)
+                yield cart.put(pkg)
+                cart.hold -= 1 # release the reserve
+
+tA_2_cA_destdict = {1: cartA1,
+                    2: cartA2,
+                    3: cartA3,}
+
+tB_2_cB_destdict = {1: cartB1,
+                    2: cartB2,
+                    3: cartB3,}
+
+env.process(roller_to_cart(
+    source = rollerA,
+    dest_cart_map = tA_2_cA_destdict))
+
+
+env.process(roller_to_cart(
+    source = rollerB,
+    dest_cart_map = tB_2_cB_destdict))
 
 
 
